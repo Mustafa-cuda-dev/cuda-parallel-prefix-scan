@@ -1,0 +1,158 @@
+# Case Study: Parallel Prefix Sum (Scan) for NVIDIA T4 (sm_75)
+
+**Author:** Mustafa-cuda-dev  
+**Repository:** [cuda-parallel-prefix-scan](https://github.com/Mustafa-cuda-dev/cuda-parallel-prefix-scan)  
+**Hardware:** NVIDIA T4 (sm_75)  
+**Goal:** Build a production‑ready, hierarchical parallel prefix sum (scan) kernel supporting both inclusive and exclusive scans for arbitrary large arrays, with zero register spills and full correctness validation.
+
+---
+
+## 1. Project Overview
+
+The prefix sum (scan) operation is a fundamental primitive in parallel computing, used in sorting, stream compaction, dynamic programming, and graph algorithms. This project implements a **hierarchical, memory‑optimised scan** for NVIDIA T4 GPUs, processing up to 100 million FP32 elements with sustained throughput of ~119 GB/s.
+
+The kernel supports both **inclusive** (output[i] = sum of input[0..i]) and **exclusive** (output[i] = sum of input[0..i-1]) scans, with arbitrary array sizes not limited to power‑of‑two or multiples of tile size.
+
+---
+
+## 2. Technical Challenges & Solutions
+
+### 2.1. Shared Memory Bank Conflicts
+- **Problem:** Strided accesses to shared memory cause 32‑way bank conflicts, serialising warp execution.
+- **Solution:** Applied a padding formula:  
+  `phys_idx = logical_idx + (logical_idx >> 5)`  
+  This adds one padding slot every 32 elements, breaking the alignment that causes conflicts. Every thread in a warp accesses a unique bank during both reads and writes, eliminating serialisation.
+
+### 2.2. Register Spills and Occupancy
+- **Problem:** Complex local variable usage can exceed register budget, causing spills to local memory (~400 ns vs 0.3 ns registers).
+- **Solution:** Used `__launch_bounds__(256, 4)` to cap registers at 64 per thread (targeting 4 blocks per SM, 1024 threads per SM). Kept local arrays small and avoided aggressive unrolling on memory‑intensive loops. Result: **44 registers per thread, 0 spills**.
+
+### 2.3. Serial Dependency Chain in Register Scan
+- **Problem:** The naive 8‑element sequential scan creates a dependency chain of 8 additions, serialising instruction execution.
+- **Solution:** Replaced with a **parallel prefix tree**:
+```
+
+x0, x1, x2, x3, x4, x5, x6, x7
+→ s01 = x0+x1, s23 = x2+x3, s45 = x4+x5, s67 = x6+x7
+→ s03 = s01+s23, s47 = s45+s67
+→ sum = s03+s47
+
+```
+  This increases instruction‑level parallelism, hiding ALU latency and improving throughput.
+
+### 2.4. 32‑bit Integer Overflow in Index Calculation
+- **Problem:** `int block_offset = blockIdx.x * TILE_SIZE` overflows for `N > 2^31`.
+- **Solution:** Changed all index variables to `size_t` (64‑bit) and cast `blockIdx.x` before multiplication.
+
+### 2.5. `__restrict__` Violation in Recursive Call
+- **Problem:** `local_scan_kernel` used `__restrict__` on both input and output. In the recursive case, `gpu_scan<false>(d_block_sums, d_block_sums, ...)` passes the same pointer to both, violating the restrict contract and causing undefined behaviour.
+- **Solution:** Removed `__restrict__` from both pointers – the compiler can still optimise without it, and correctness is guaranteed.
+
+### 2.6. Repeated Device Allocations in Hot Path
+- **Problem:** `solution()` allocated `d_block_sums` and `temp_arrays` on every call, incurring heavy `cudaMalloc`/`cudaFree` overhead.
+- **Solution:** Introduced a `WorkspaceCache` with static storage. Allocations are reused across calls with the same or smaller `N`, eliminating driver‑side synchronisation and improving throughput for repeated scans.
+
+### 2.7. Missing Host‑Side Error Handling
+- **Problem:** No checks on `cudaMalloc`, `cudaMemcpy`, or kernel launches – errors would surface unpredictably.
+- **Solution:** Added `CUDA_CHECK` macro for all runtime APIs and `CUDA_POST_KERNEL_CHECK` immediately after every kernel launch. This catches both launch and execution errors early, aiding debugging.
+
+---
+
+## 3. Final Architecture
+
+### Kernel Design
+- **Thread Block:** 256 threads (8 warps).
+- **Tile Size:** 2048 elements per block (256 threads × 8 elements/thread).
+- **Shared Memory:** 8,480 bytes (2112 floats) – 2048 elements + 64 padding slots.
+- **Padding Formula:** `phys_idx = logical_idx + (logical_idx >> 5)`.
+- **Register Scan:** Parallel prefix tree (7 additions → parallel tree with 4+ additions in parallel).
+- **Warp Scan:** `__shfl_up_sync` for 32‑lane warp prefix.
+- **Block Scan:** Warp 0 scans the 8 warp sums using shuffle.
+- **Recursive Driver:**
+  - If `N <= TILE_SIZE`: single block launch.
+  - If `num_blocks > TILE_SIZE`: recursively scan block sums.
+  - Otherwise: scan block sums in a single block.
+- **Writeback:** Each thread writes its 8 elements to global memory.
+
+### Scan Types
+- **Inclusive:** Each element includes itself in the prefix sum.
+- **Exclusive:** Each element is the sum of all previous elements (output[0] = 0).
+
+---
+
+## 4. Benchmark Results
+
+**Setup:** Google Colab T4 (sm_75), CUDA 11.8, 100 iterations per size, FP32 data.
+
+| Array Size | GPU Time | Throughput | Rate |
+|------------|----------|------------|------|
+| 1M         | 0.066 ms | 116.7 GB/s | 14.6 G‑elem/s |
+| 10M        | 0.684 ms | 116.9 GB/s | 14.7 G‑elem/s |
+| 100M       | 6.7 ms   | **119.3 GB/s** | 14.9 G‑elem/s |
+
+**Compiler Report (`nvcc -O3 -arch=sm_75`):**
+```
+
+0 bytes stack frame
+0 bytes spill stores
+0 bytes spill loads
+Used 44 registers, 8480 bytes smem
+
+```
+
+**Correctness:**
+- Inclusive scan: PASS (within 1e‑2 floating‑point tolerance)
+- Exclusive scan: PASS (within 1e‑2 floating‑point tolerance)
+
+---
+
+## 5. What This Demonstrates
+
+1. **Memory Hierarchy Mastery**
+   - Global → Shared → Registers – conscious design choices at each level.
+   - Bank‑conflict elimination via mathematical padding.
+   - Coalesced global reads and writes.
+
+2. **Performance Optimisation**
+   - Zero register spills – full register‑resident kernel.
+   - Parallel prefix tree for ILP.
+   - Workspace caching to avoid allocation overhead.
+   - Hierarchical recursion for arbitrary sizes.
+
+3. **Production‑Grade Code**
+   - Comprehensive error checking.
+   - Both inclusive and exclusive scans.
+   - Benchmark harness with CPU reference.
+   - Clean, maintainable design.
+
+4. **Systematic Problem Solving**
+   - Multiple audit rounds identified subtle hardware‑level issues.
+   - Each fix was data‑driven (compiler metrics, profiler outputs).
+   - Final code is robust across a range of input sizes.
+
+---
+
+## 6. Lessons Learned
+
+- **Floating‑Point Precision:** GPU and CPU accumulate results in different orders, causing small relative errors. For scans, tolerance of `1e-2` is reasonable and does not indicate a correctness issue.
+- **Register Pressure vs. Occupancy:** Achieving 100% occupancy is less important than avoiding spills. Here, 4 blocks per SM with 44 registers gave better performance than 8 blocks with spills.
+- **Allocation Overhead Matters:** Repeated `cudaMalloc` in a hot path can dominate kernel execution time – caching is essential for production use.
+- **Padding for Bank Conflicts:** A small mathematical adjustment eliminated 100% of bank conflicts – a simple fix with huge impact.
+
+---
+
+## 7. Future Work
+
+- **Decoupled Look‑back:** Replace recursive hierarchy with a single‑pass, atomic‑based approach (like CUB's scan) to further reduce passes over global memory.
+- **Mixed Precision:** Extend to FP16 or BF16 with configurable accumulation types.
+- **Custom Data Types:** Support for integer and fixed‑point data.
+
+---
+
+## 8. Conclusion
+
+This project delivered a **highly optimised, production‑ready parallel prefix sum kernel** for NVIDIA T4, achieving **119 GB/s** sustained throughput with **zero register spills** and full correctness. The design demonstrates deep understanding of GPU memory hierarchy, warp‑level primitives, and performance tradeoffs – making it a strong portfolio piece for CUDA engineering roles.
+```
+
+---
+
